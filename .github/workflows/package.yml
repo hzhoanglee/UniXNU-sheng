@@ -332,6 +332,16 @@ jobs:
               raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
           PY
 
+      - name: fingerprint firmware
+        if: inputs.os == 'macos'
+        working-directory: device
+        run: |
+          # The release pipeline unpacks the stock firmware after the runtime addon is staged,
+          # so the fingerprint TAs have to be in the cache before it starts.
+          python3 scripts/download-sheng-firmware.py
+          python3 scripts/extract-sheng-firmware.py --delete-archive
+          echo "UNIXNU_REQUIRE_FINGERPRINT_TA=1" >> "$GITHUB_ENV"
+
       - name: package
         working-directory: device
         env:
