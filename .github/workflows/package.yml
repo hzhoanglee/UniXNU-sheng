@@ -190,6 +190,14 @@ jobs:
           path: uefi-sheng
           submodules: false
 
+      - name: use the macos partition
+        working-directory: device
+        run: |
+          git -C drivers/ShengUfs apply --verbose "$PWD/patches/macos-partition/ShengUfs.patch"
+          git apply --verbose patches/macos-partition/SourceStorage.patch
+          grep -q 'wantedMacos\[\] = "macos"' drivers/ShengUfs/RootLayout.h
+          grep -q 'native_ufs_part_find("macos"' package/SourceStorage.cpp
+
       - name: select Xcode
         run: |
           XCODE_DEV=""
@@ -278,7 +286,7 @@ jobs:
           seed = sys.argv[1].lower()
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               out.write('seed=' + seed + '\n')
-              out.write('key=data-seed-v3-' + hashlib.sha256(seed.encode()).hexdigest()[:16] + '\n')
+              out.write('key=data-seed-v3-' + (os.environ.get('INPUT_DATA_GIB') or 'default') + 'g-' + hashlib.sha256(seed.encode()).hexdigest()[:16] + '\n')
           PY
 
       - uses: actions/cache@v4
