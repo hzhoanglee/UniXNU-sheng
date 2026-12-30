@@ -198,6 +198,13 @@ jobs:
           grep -q 'wantedMacos\[\] = "macos"' drivers/ShengUfs/RootLayout.h
           grep -q 'native_ufs_part_find("macos"' package/SourceStorage.cpp
 
+      - name: let sandboxed apps save compiled shaders
+        working-directory: NativeMetal
+        run: |
+          git apply --verbose ../device/patches/nativemetal/sandbox-cache.patch
+          grep -q 'skipParentCheck' objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+          python3 tools/test_sandbox_cache_dir.py
+
       - name: select Xcode
         run: |
           XCODE_DEV=""

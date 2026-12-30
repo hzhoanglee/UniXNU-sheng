@@ -1,0 +1,189 @@
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index dd5eaad..dd12ac9 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -295,7 +295,15 @@ bool fsync_fd(int fd) {
+ #if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
+     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+ #endif
+-    return ::fsync(fd) == 0;
++    if (::fsync(fd) == 0) return true;
++#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
++    // The WebKit GPU sandbox can allow writes and rename but deny sync.
++    // Only this disposable cache tolerates that denial. A partial entry
++    // after a crash will fail the length or digest check on load.
++    return errno == EPERM;
++#else
++    return false;
++#endif
+ }
+ 
+ bool is_metal_sandbox_cache_dir(const char *cache_dir) {
+diff --git a/cpp/air-to-nir/tests/test_cache_sync_macos.cpp b/cpp/air-to-nir/tests/test_cache_sync_macos.cpp
+new file mode 100644
+index 0000000..98d75d4
+--- /dev/null
++++ b/cpp/air-to-nir/tests/test_cache_sync_macos.cpp
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Standalone macOS regression. From cpp/air-to-nir run
++// clang++ -std=c++20 -Iinclude -Wl,-dead_strip tests/test_cache_sync_macos.cpp src/mtlb_parser.cpp -o /tmp/cache-sync
++#include <cassert>
++#include <cerrno>
++#include <cstdlib>
++#include <filesystem>
++#include <fcntl.h>
++#include <unistd.h>
++
++static int syncError;
++static int testFsync(int) { errno = syncError; return syncError ? -1 : 0; }
++static int testFcntl(int, int, ...) { errno = EPERM; return -1; }
++
++// Keep the store, digest, close and atomic rename real. Only inject sync failures.
++#define fsync testFsync
++#define fcntl testFcntl
++#include "../src/air_cache.cpp"
++#undef fcntl
++#undef fsync
++const char *nm_air_compiler_revision() { return "cache-sync-test"; }
++
++int main() {
++    namespace fs = std::filesystem;
++    char tmp[] = "/tmp/nm-sync-XXXXXX";
++    assert(mkdtemp(tmp));
++    NmAirCacheKey key{};
++    memset(key.hex, '0', 64);
++    NmAirCompiledShader shader{};
++    uint8_t code[16]{};
++    shader.ir3_bytes = code;
++    shader.ir3_byte_count = shader.reflection.binary_bytes = sizeof(code);
++    shader.reflection.chip_id = NM_AIR_CHIP_ADRENO_740;
++    const auto file = cache_entry_path(tmp, key, false);
++    for (int error : {EIO, ENOSPC, EACCES, EPERM, 0}) {
++        syncError = error;
++        const auto status = nm_air_cache_store(tmp, &key, &shader);
++        const bool publish = error == 0 || error == EPERM;
++        assert(status == (publish ? NM_AIR_CACHE_STORED : NM_AIR_CACHE_ERR_IO));
++        assert(fs::exists(file) == publish);
++        if (publish) fs::remove(file);
++        assert(fs::is_empty(fs::path(file).parent_path()));
++    }
++    fs::remove_all(tmp);
++}
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 539a785..f22beca 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -561,7 +561,15 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+             parent = next;
+         }
+         const char *parentPath = parent.fileSystemRepresentation;
+-        if (parentPath && parentPath[0] != '\0' && ::access(parentPath, W_OK | X_OK) != 0) {
++        BOOL skipParentCheck = NO;
++#if TARGET_OS_OSX
++        // Chromium's gpu.sb grants file-write-create on the com.apple.metal directories but not
++        // file-write-data on their parent, so access(W_OK) fails although mkdir() is allowed.
++        // Try mkdir() itself there; otherwise the cache only works once the directory exists.
++        skipParentCheck = (metalFilePrefix && metalFilePrefix[0] != '\0');
++#endif
++        if (!skipParentCheck && parentPath && parentPath[0] != '\0' &&
++            ::access(parentPath, W_OK | X_OK) != 0) {
+             return NO;
+         }
+         // Pass attributes:nil so NSFileManager does not follow mkdir() with chmod(),
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalPsoCache.hpp b/objc/NativeAdrenoMetalV2/NativeMetalPsoCache.hpp
+index e992da1..4bc80fe 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalPsoCache.hpp
++++ b/objc/NativeAdrenoMetalV2/NativeMetalPsoCache.hpp
+@@ -338,7 +338,14 @@ inline bool fsync_fd(int fd) {
+ #if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
+     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+ #endif
+-    return ::fsync(fd) == 0;
++    if (::fsync(fd) == 0) return true;
++#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
++    // As in air_cache.cpp: the WebKit GPU sandbox allows the write and the rename but denies the
++    // sync. A partial entry after a crash fails the length or digest check on load.
++    return errno == EPERM;
++#else
++    return false;
++#endif
+ }
+ 
+ inline uint64_t key_prefix_u64(const Key &key) {
+diff --git a/tools/test_sandbox_cache_dir.py b/tools/test_sandbox_cache_dir.py
+new file mode 100644
+index 0000000..e05462f
+--- /dev/null
++++ b/tools/test_sandbox_cache_dir.py
+@@ -0,0 +1,70 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""macOS host test: the driver's cache directory selection under Chromium's GPU sandbox rules for Metal caches.
++
++usage: test_sandbox_cache_dir.py [NativeAdrenoMetalV2.mm]
++"""
++import os, plistlib, re, shutil, subprocess, sys, tempfile
++from pathlib import Path
++
++SOURCE = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
++BUNDLE = f'org.unixnu.cache-test.{os.getpid()}'
++MAIN = '''
++int main(int argc, char **argv) { @autoreleasepool {
++    BOOL naming = NO;
++    NSString *dir = nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-air-cache", argc > 1 ? nullptr : "functions", NO, &naming);
++    printf("%d %s\\n", naming ? 1 : 0, dir ? dir.fileSystemRepresentation : "none");
++} }
++'''
++# The rules of allow-metal-shader-cache-in (sandbox/policy/mac/common.sb), with every other write denied.
++PROFILE = '''(version 1)(allow default)(deny file-write*)(allow file-write-data (literal "/dev/null"))
++(allow file-write-create (require-all (vnode-type DIRECTORY)
++  (require-any (literal "{d}") (subpath "{d}/com.apple.metalfe") (subpath "{d}/com.apple.metal"))))
++(allow file-write-data file-write-create file-write-unlink file-write-xattr
++  (regex #"^{r}/com\\.apple\\.metal/[^/]+/(libraries|functions)[0-9]*\\.(data|list)(\\.tmp)?$"))
++'''
++
++
++def main():
++    text = SOURCE.read_text()
++    start = text.index('static BOOL nm_v2_log_cache_enabled(void)')
++    end = text.index('\n}\n', text.index('static NSString *nm_v2_pick_writable_cache_dir(')) + 3
++    cache = os.path.realpath(subprocess.check_output(['getconf', 'DARWIN_USER_CACHE_DIR'], text=True).strip())
++    home = Path(cache) / BUNDLE
++    assert not home.exists()
++    with tempfile.TemporaryDirectory(prefix='nm-cache-') as temp:
++        app = Path(temp) / 'Test.app/Contents'
++        (app / 'MacOS').mkdir(parents=True)
++        plistlib.dump({'CFBundleIdentifier': BUNDLE, 'CFBundleExecutable': 'Test', 'CFBundlePackageType': 'APPL'}, open(app / 'Info.plist', 'wb'))
++        source = Path(temp) / 'test.mm'
++        source.write_text('#import <Foundation/Foundation.h>\n#include <fcntl.h>\n#include <unistd.h>\n' + text[start:end] + MAIN)
++        binary = app / 'MacOS/Test'
++        subprocess.run(['xcrun', 'clang++', '-std=c++20', '-fobjc-arc', '-Wall', '-Wno-unused-function', '-framework', 'Foundation',
++                        str(source), '-o', str(binary)], check=True)
++        profile = PROFILE.format(d=home, r=re.escape(str(home)))
++        run = lambda *a: subprocess.run(a, check=True, capture_output=True, text=True, cwd='/').stdout.strip()
++        wanted = f'1 {home}/com.apple.metal/NativeAdrenoMetalV2-air-cache'
++        same = lambda got: got.replace('/var/folders', '/private/var/folders').replace('/private/private', '/private') == wanted
++        failed = []
++        try:
++            for name, prepare in (('no directory', lambda: None), ('app directory only', lambda: home.mkdir()),
++                                  ('all directories', lambda: (home / 'com.apple.metal/NativeAdrenoMetalV2-air-cache').mkdir(parents=True))):
++                shutil.rmtree(home, ignore_errors=True)
++                prepare()
++                got = run('/usr/bin/sandbox-exec', '-p', profile, str(binary))
++                print(f'{"ok  " if same(got) else "FAIL"} {name}: {got}')
++                failed += [] if same(got) else [name]
++            shutil.rmtree(home, ignore_errors=True)
++            deny = '(version 1)(allow default)(deny file-write*)'
++            got = run('/usr/bin/sandbox-exec', '-p', deny, str(binary))
++            print(f'{"ok  " if got == "0 none" else "FAIL"} every write denied: {got}')
++            failed += [] if got == '0 none' and not home.exists() else ['denied']
++        finally:
++            shutil.rmtree(home, ignore_errors=True)
++    if failed:
++        raise SystemExit('FAILED: ' + ', '.join(failed))
++    print('PASS')
++
++
++if __name__ == '__main__':
++    main()
